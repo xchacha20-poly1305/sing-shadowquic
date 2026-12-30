@@ -237,7 +237,6 @@ func TestRustClient(t *testing.T) {
 			})
 			if proto == shadow {
 				t.Run("ZeroRTTReconnect", func(t *testing.T) {
-					requireRustSessionResumption(t)
 					d, log := rustClient(t, proto, p, server, password, false)
 					require.NoError(t, transfer(t, d, dst.tcp))
 					// Wait until Rust discards the idle connection but retains the session ticket.

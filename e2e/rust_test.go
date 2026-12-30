@@ -53,12 +53,7 @@ func (l *rustLog) waitFor(t *testing.T, event string) {
 	}, timeout, 10*time.Millisecond, "missing Rust event %q", event)
 }
 
-const rustImage = "ghcr.io/spongebob888/shadowquic:0.5.1"
-
-func requireRustSessionResumption(t *testing.T) {
-	t.Helper()
-	t.Skip("ShadowQUIC currently creates a new endpoint on reconnect and loses the session ticket cache")
-}
+const rustImage = "ghcr.io/spongebob888/shadowquic:0.5.2"
 
 var docker *dockerclient.Client
 

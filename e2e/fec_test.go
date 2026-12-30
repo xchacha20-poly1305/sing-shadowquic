@@ -371,7 +371,6 @@ func TestShadowFEC(t *testing.T) {
 
 // This test needs a Rust client that retains its endpoint's ticket cache.
 func TestRustFECZeroRTT(t *testing.T) {
-	requireRustSessionResumption(t)
 	p := generateCertificates(t)
 	dst := startEcho(t)
 	dir := direction(6, 4, false)
