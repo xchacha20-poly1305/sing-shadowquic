@@ -45,7 +45,7 @@ func resolveDirection(d *FECDirectionOptions) (fecDirection, error) {
 		return result, nil
 	}
 	enabled := d.Enable == nil || *d.Enable
-	n, k := uint8(255), uint8(233)
+	n, k := uint8(255), uint8(189)
 	if d.N != nil {
 		n = *d.N
 	}
