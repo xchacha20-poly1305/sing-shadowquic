@@ -12,6 +12,44 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+const (
+	connOpcode = 1
+	fecOpcode  = 3
+
+	connGetStats = 0
+	fecAdvertise = 0
+	fecGetStats  = 1
+
+	extensionOK              = 0
+	extensionError           = 1
+	extensionErrNotAvailable = 0
+
+	extensionOpcodeSize = 8
+	extensionHeaderSize = extensionOpcodeSize + 1 // subcommand
+	extensionLengthSize = 4
+	connStatsSize       = 3*8 + 2 // lost, sent, RTT, MTU
+	fecStatsSize        = 5 * 8   // five uint64 counters
+	extensionTimeout    = 10 * time.Second
+)
+
+const (
+	fecDefaultN            uint8 = 255
+	fecDefaultK            uint8 = 189
+	fecDefaultFlushTimeout       = 10 * time.Millisecond
+	fecDisabledN                 = 0
+	fecAdaptiveEnabled           = 1
+
+	fecParameterVersion   = 1
+	fecVersionSize        = 1
+	fecNOffset            = 0
+	fecKOffset            = 1
+	fecAdaptiveOffset     = 2
+	fecFlushTimeoutOffset = 3
+	fecDirectionSize      = fecFlushTimeoutOffset + 4           // uint32 milliseconds
+	fecParameterSize      = fecVersionSize + 2*fecDirectionSize // TX, RX
+	fecMaxParameterSize   = 4096
+)
+
 // FECOptions configures each direction from the local endpoint's perspective.
 // A nil direction is disabled. An empty direction negotiates the defaults.
 type FECOptions struct {
@@ -30,6 +68,7 @@ type FECDirectionOptions struct {
 	Redundancy   *float64
 	FlushTimeout *time.Duration
 }
+
 type fecDirection struct {
 	params                     quic.ShadowQUICFECParameters
 	initial, fixed, timeoutSet bool
@@ -45,11 +84,11 @@ func resolveDirection(d *FECDirectionOptions) (fecDirection, error) {
 		return result, nil
 	}
 	enabled := d.Enable == nil || *d.Enable
-	n, k := uint8(255), uint8(189)
+	n, k := fecDefaultN, fecDefaultK
 	if d.N != nil {
 		n = *d.N
 	}
-	timeout := 10 * time.Millisecond
+	timeout := fecDefaultFlushTimeout
 	if d.FlushTimeout != nil {
 		timeout = *d.FlushTimeout
 		if timeout < 0 || timeout%time.Millisecond != 0 || timeout/time.Millisecond > math.MaxUint32 {
@@ -62,10 +101,10 @@ func resolveDirection(d *FECDirectionOptions) (fecDirection, error) {
 		if d.K != nil || !(r >= 0 && r < 1) || n == 1 {
 			return result, E.New("invalid FEC redundancy or dimensions")
 		}
-		if enabled && d.Initial && r > 0 && (d.N == nil || n == 0) {
+		if enabled && d.Initial && r > 0 && (d.N == nil || n == fecDisabledN) {
 			return result, E.New("initial FEC requires explicit N")
 		}
-		if r == 0 || n == 0 {
+		if r == 0 || n == fecDisabledN {
 			return result, nil
 		}
 		k = uint8(max(1, min(int(n)-1, int(math.Round(float64(n)*(1-r))))))
@@ -73,7 +112,7 @@ func resolveDirection(d *FECDirectionOptions) (fecDirection, error) {
 		if enabled && d.Initial {
 			return result, E.New("initial FEC requires explicit dimensions")
 		}
-	case n == 0 && (d.K == nil || *d.K == 0):
+	case n == fecDisabledN && (d.K == nil || *d.K == 0):
 		if enabled && d.Initial {
 			return result, E.New("invalid initial FEC dimensions")
 		}
@@ -125,54 +164,50 @@ func configureFEC(cfg *quic.Config, options *FECOptions, client bool) (*fecSetti
 	return &fecSettings{tx, rx}, nil
 }
 
-const (
-	connOpcode = 1
-	fecOpcode  = 3
-)
-
 func appendFEC(b []byte, p quic.ShadowQUICFECConfig) []byte {
-	b = binary.BigEndian.AppendUint32(b, 15)
-	b = append(b, 1)
-	for _, d := range []quic.ShadowQUICFECParameters{p.TX, p.RX} {
+	b = binary.BigEndian.AppendUint32(b, fecParameterSize)
+	b = append(b, fecParameterVersion)
+	for _, direction := range []quic.ShadowQUICFECParameters{p.TX, p.RX} {
 		var adaptive byte
-		if d.Adaptive {
-			adaptive = 1
+		if direction.Adaptive {
+			adaptive = fecAdaptiveEnabled
 		}
-		b = append(b, d.N, d.K, adaptive)
-		b = binary.BigEndian.AppendUint32(b, uint32(d.FlushTimeout/time.Millisecond))
+		b = append(b, direction.N, direction.K, adaptive)
+		b = binary.BigEndian.AppendUint32(b, uint32(direction.FlushTimeout/time.Millisecond))
 	}
 	return b
 }
 
 func readFEC(r io.Reader) (quic.ShadowQUICFECConfig, error) {
 	var config quic.ShadowQUICFECConfig
-	var buffer [19]byte
-	if _, err := io.ReadFull(r, buffer[:4]); err != nil {
+	var buffer [extensionLengthSize + fecParameterSize]byte
+	if _, err := io.ReadFull(r, buffer[:extensionLengthSize]); err != nil {
 		return config, err
 	}
-	length := binary.BigEndian.Uint32(buffer[:4])
-	if length < 15 || length > 4096 {
+	length := binary.BigEndian.Uint32(buffer[:extensionLengthSize])
+	if length < fecParameterSize || length > fecMaxParameterSize {
 		return config, E.New("invalid FEC parameter length")
 	}
-	if _, err := io.ReadFull(r, buffer[4:]); err != nil {
+	payload := buffer[extensionLengthSize:]
+	if _, err := io.ReadFull(r, payload); err != nil {
 		return config, err
 	}
-	if buffer[4] != 1 {
+	if payload[0] != fecParameterVersion {
 		return config, E.New("invalid FEC extension")
 	}
 	for i, parameters := range []*quic.ShadowQUICFECParameters{&config.TX, &config.RX} {
-		data := buffer[5+i*7:]
-		if data[0] == 0 {
+		data := payload[fecVersionSize+i*fecDirectionSize:]
+		if data[fecNOffset] == fecDisabledN {
 			continue
 		}
-		parameters.Adaptive = data[2] != 0
-		parameters.N, parameters.K = data[0], data[1]
+		parameters.Adaptive = data[fecAdaptiveOffset] != 0
+		parameters.N, parameters.K = data[fecNOffset], data[fecKOffset]
 		if parameters.K == 0 || parameters.K >= parameters.N {
 			return config, E.New("invalid peer FEC dimensions")
 		}
-		parameters.FlushTimeout = time.Duration(binary.BigEndian.Uint32(data[3:])) * time.Millisecond
+		parameters.FlushTimeout = time.Duration(binary.BigEndian.Uint32(data[fecFlushTimeoutOffset:])) * time.Millisecond
 	}
-	_, err := io.CopyN(io.Discard, r, int64(length-15))
+	_, err := io.CopyN(io.Discard, r, int64(length-fecParameterSize))
 	return config, err
 }
 
@@ -181,10 +216,10 @@ func sameDimensions(a, b quic.ShadowQUICFECParameters) bool {
 }
 
 func (f *fecSettings) negotiate(ctx context.Context, c *quic.Conn) error {
-	if f == nil || (f.tx.initial || f.tx.params.N == 0) && (f.rx.initial || f.rx.params.N == 0) {
+	if f == nil || (f.tx.initial || f.tx.params.N == fecDisabledN) && (f.rx.initial || f.rx.params.N == fecDisabledN) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, extensionTimeout)
 	defer cancel()
 	stream, err := c.OpenStreamSync(ctx)
 	if err != nil {
@@ -204,7 +239,7 @@ func (f *fecSettings) negotiate(ctx context.Context, c *quic.Conn) error {
 		TX: f.tx.params,
 		RX: f.rx.params,
 	}
-	if _, err = stream.Write(appendFEC(append(request, 0), params)); err != nil {
+	if _, err = stream.Write(appendFEC(append(request, fecAdvertise), params)); err != nil {
 		return err
 	}
 	var status [1]byte
@@ -214,10 +249,10 @@ func (f *fecSettings) negotiate(ctx context.Context, c *quic.Conn) error {
 		}
 		return err
 	}
-	if status[0] == 1 {
+	if status[0] == extensionError {
 		return nil
 	}
-	if status[0] != 0 {
+	if status[0] != extensionOK {
 		return E.New("invalid FEC response")
 	}
 	ack, err := readFEC(stream)
@@ -225,12 +260,12 @@ func (f *fecSettings) negotiate(ctx context.Context, c *quic.Conn) error {
 		return err
 	}
 	if ack.TX.Adaptive && !params.TX.Adaptive || ack.RX.Adaptive && !params.RX.Adaptive ||
-		(ack.RX.N != 0 && !sameDimensions(ack.RX, params.RX)) ||
+		(ack.RX.N != fecDisabledN && !sameDimensions(ack.RX, params.RX)) ||
 		(f.tx.initial && !sameDimensions(ack.TX, params.TX)) ||
-		(params.TX.N == 0 && ack.TX.N != 0) {
+		(params.TX.N == fecDisabledN && ack.TX.N != fecDisabledN) {
 		return E.New("conflicting FEC parameters")
 	}
-	if f.tx.initial || ack.TX.N == 0 {
+	if f.tx.initial || ack.TX.N == fecDisabledN {
 		return nil
 	}
 	if err := c.EnableShadowQUICFEC(quic.ShadowQUICFECConfig{TX: ack.TX}); err != nil {
@@ -241,7 +276,7 @@ func (f *fecSettings) negotiate(ctx context.Context, c *quic.Conn) error {
 }
 
 func (d fecDirection) accept(request quic.ShadowQUICFECParameters, transmit bool) quic.ShadowQUICFECParameters {
-	if request.N == 0 || d.params.N == 0 {
+	if request.N == fecDisabledN || d.params.N == fecDisabledN {
 		return quic.ShadowQUICFECParameters{}
 	}
 	request.Adaptive = request.Adaptive && d.params.Adaptive
@@ -260,15 +295,16 @@ func (d fecDirection) accept(request quic.ShadowQUICFECParameters, transmit bool
 func (s *serverSession) handleExtension(stream *quic.Stream, r io.Reader) {
 	defer stream.Close()
 	defer stream.CancelRead(0)
-	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
-	var header [9]byte
+	_ = stream.SetDeadline(time.Now().Add(extensionTimeout))
+	var header [extensionHeaderSize]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil || s.requireSunnyAuth {
 		return
 	}
-	opcode := binary.BigEndian.Uint64(header[:8])
-	if opcode == connOpcode && header[8] == 0 {
+	opcode := binary.BigEndian.Uint64(header[:extensionOpcodeSize])
+	subcommand := header[extensionOpcodeSize]
+	if opcode == connOpcode && subcommand == connGetStats {
 		stats := s.quicConn.ConnectionStats()
-		response := binary.BigEndian.AppendUint32([]byte{0}, 26)
+		response := binary.BigEndian.AppendUint32([]byte{extensionOK}, connStatsSize)
 		response = binary.BigEndian.AppendUint64(response, stats.PacketsLost)
 		response = binary.BigEndian.AppendUint64(response, stats.PacketsSent)
 		response = binary.BigEndian.AppendUint64(response, math.Float64bits(float64(stats.SmoothedRTT)/float64(time.Millisecond)))
@@ -279,21 +315,21 @@ func (s *serverSession) handleExtension(stream *quic.Stream, r io.Reader) {
 	if opcode != fecOpcode {
 		return
 	}
-	if header[8] == 1 {
+	if subcommand == fecGetStats {
 		stats := s.quicConn.ShadowQUICFECStats()
-		response := binary.BigEndian.AppendUint32([]byte{0}, 40)
+		response := binary.BigEndian.AppendUint32([]byte{extensionOK}, fecStatsSize)
 		for _, count := range [...]uint64{stats.SourcesRX, stats.Recovered, stats.RepairsRX, stats.SourcesTX, stats.RepairsTX} {
 			response = binary.BigEndian.AppendUint64(response, count)
 		}
 		_, _ = stream.Write(response)
 		return
 	}
-	if header[8] != 0 {
+	if subcommand != fecAdvertise {
 		return
 	}
 	req, err := readFEC(r)
 	if err != nil || !s.fecClaimed.CompareAndSwap(false, true) {
-		_, _ = stream.Write([]byte{1, 0})
+		_, _ = stream.Write([]byte{extensionError, extensionErrNotAvailable})
 		return
 	}
 	select {
@@ -304,8 +340,8 @@ func (s *serverSession) handleExtension(stream *quic.Stream, r io.Reader) {
 	var resp quic.ShadowQUICFECConfig
 	if fec := s.fec; fec != nil {
 		// Both messages are from the client's perspective.
-		if fec.tx.initial && req.RX.N != 0 && !sameDimensions(req.RX, fec.tx.params) {
-			_, _ = stream.Write([]byte{1, 0})
+		if fec.tx.initial && req.RX.N != fecDisabledN && !sameDimensions(req.RX, fec.tx.params) {
+			_, _ = stream.Write([]byte{extensionError, extensionErrNotAvailable})
 			return
 		}
 		resp.TX = fec.rx.accept(req.TX, false)
@@ -319,12 +355,12 @@ func (s *serverSession) handleExtension(stream *quic.Stream, r io.Reader) {
 			cfg.RX = quic.ShadowQUICFECParameters{}
 		}
 		if err := s.quicConn.EnableShadowQUICFEC(cfg); err != nil {
-			_, _ = stream.Write([]byte{1, 0})
+			_, _ = stream.Write([]byte{extensionError, extensionErrNotAvailable})
 			return
 		}
 		startAdaptiveFEC(s.quicConn, cfg.TX)
 	}
-	_, _ = stream.Write(appendFEC([]byte{0}, resp))
+	_, _ = stream.Write(appendFEC([]byte{extensionOK}, resp))
 }
 
 // Sample only the local transmit path. Small windows accumulate until the
