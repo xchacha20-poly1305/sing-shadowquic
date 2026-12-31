@@ -38,6 +38,14 @@ type udpPacket struct {
 	dst  M.Socksaddr
 }
 
+func (p udpPacket) copyTo(buffer *buf.Buffer) error {
+	if p.data.Len() > buffer.FreeLen() {
+		return io.ErrShortBuffer
+	}
+	_, err := buffer.Write(p.data.Bytes())
+	return err
+}
+
 type udpPacketConn struct {
 	ctx           context.Context
 	cancel        context.CancelCauseFunc
@@ -104,7 +112,7 @@ func (c *udpPacketConn) FrontHeadroom() int {
 func (c *udpPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	select {
 	case packet := <-c.data:
-		_, err := buffer.Write(packet.data.Bytes())
+		err := packet.copyTo(buffer)
 		packet.data.Release()
 		if err != nil {
 			return M.Socksaddr{}, err

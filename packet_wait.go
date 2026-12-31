@@ -19,7 +19,7 @@ func (c *udpPacketConn) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
 	case packet := <-c.data:
 		if c.readWaitOptions.NeedHeadroom() {
 			buffer := c.readWaitOptions.NewPacketBuffer()
-			_, err := buffer.Write(packet.data.Bytes())
+			err := packet.copyTo(buffer)
 			packet.data.Release()
 			if err != nil {
 				buffer.Release()
